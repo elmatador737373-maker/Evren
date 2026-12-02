@@ -3265,6 +3265,175 @@ async def on_raw_reaction_add(payload):
             m = await ch.fetch_message(payload.message_id)
             await m.remove_reaction(payload.emoji, member)
 
+import threading
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+
+import discord
+from flask import jsonify, render_template_string, request
+
+MAX_MESSAGES_PER_CHANNEL = 500
+
+chat_data_lock = threading.Lock()
+discord_chat_logs = defaultdict(
+    lambda: {
+        "guild_name": "",
+        "channels": defaultdict(lambda: {"channel_name": "", "messages": deque(maxlen=MAX_MESSAGES_PER_CHANNEL)}),
+    }
+)
+
+
+def record_discord_message(message: discord.Message) -> None:
+    if not message.guild or not isinstance(message.channel, discord.TextChannel):
+        return
+
+    guild_id = str(message.guild.id)
+    channel_id = str(message.channel.id)
+    created_at = (
+        (message.created_at or datetime.now(timezone.utc))
+        .astimezone(timezone.utc)
+        .strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+
+    entry = {
+        "id": str(message.id),
+        "author": str(message.author),
+        "author_id": str(message.author.id),
+        "is_bot": message.author.bot,
+        "content": message.content or "[Nessun testo / allegato o embed]",
+        "timestamp": created_at,
+        "attachments": [att.url for att in message.attachments],
+    }
+
+    with chat_data_lock:
+        guild_bucket = discord_chat_logs[guild_id]
+        guild_bucket["guild_name"] = message.guild.name
+        channel_bucket = guild_bucket["channels"][channel_id]
+        channel_bucket["channel_name"] = message.channel.name
+        channel_bucket["messages"].append(entry)
+
+
+async def preload_recent_chats(client: discord.Client, limit_per_channel: int = 25) -> None:
+    for guild in client.guilds:
+        for channel in guild.text_channels:
+            perms = channel.permissions_for(guild.me)
+            if perms.read_messages and perms.read_message_history:
+                try:
+                    async for msg in channel.history(limit=limit_per_channel):
+                        record_discord_message(msg)
+                except discord.Forbidden:
+                    continue
+
+
+def get_chats_snapshot(guild_filter: str | None = None, channel_filter: str | None = None) -> list[dict]:
+    snapshot = []
+    with chat_data_lock:
+        for g_id, g_data in discord_chat_logs.items():
+            if guild_filter and g_id != guild_filter:
+                continue
+            channels_list = []
+            for c_id, c_data in g_data["channels"].items():
+                if channel_filter and c_id != channel_filter:
+                    continue
+                channels_list.append(
+                    {
+                        "channel_id": c_id,
+                        "channel_name": c_data["channel_name"],
+                        "messages": list(c_data["messages"]),
+                    }
+                )
+            snapshot.append(
+                {
+                    "guild_id": g_id,
+                    "guild_name": g_data["guild_name"],
+                    "channels": channels_list,
+                }
+            )
+    return snapshot
+
+
+CHATS_HTML_TEMPLATE = """
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <title>Monitor Chat Discord</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #121417; color: #e6edf3; margin: 20px; }
+    .controls { margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
+    select, button, input { background: #1f242c; color: #e6edf3; border: 1px solid #30363d; padding: 8px 12px; border-radius: 6px; }
+    .guild { border: 1px solid #2b313a; border-radius: 8px; padding: 14px; margin-bottom: 18px; background: #181c22; }
+    .channel { margin-top: 12px; padding-left: 12px; border-left: 2px solid #3b82f6; }
+    .msg { padding: 6px 0; border-bottom: 1px solid #242933; font-size: 14px; }
+    .meta { color: #8b949e; font-size: 12px; }
+    .author { font-weight: bold; color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Monitor Chat Discord</h1>
+  <form class="controls" method="get" action="/chats">
+    <select name="guild_id">
+      <option value="">Tutti i server</option>
+      {% for g in all_guilds %}
+        <option value="{{ g.guild_id }}" {% if g.guild_id == selected_guild %}selected{% endif %}>{{ g.guild_name }}</option>
+      {% endfor %}
+    </select>
+    <input type="text" name="channel_id" placeholder="Filtra Channel ID (opzionale)" value="{{ selected_channel or '' }}">
+    <button type="submit">Applica filtro</button>
+    <a href="/chats" style="color:#93c5fd;align-self:center;">Reset</a>
+  </form>
+
+  {% for g in guilds %}
+    <div class="guild">
+      <h2>{{ g.guild_name }} <span class="meta">({{ g.guild_id }})</span></h2>
+      {% for ch in g.channels %}
+        <div class="channel">
+          <h3>#{{ ch.channel_name }} <span class="meta">({{ ch.channel_id }})</span></h3>
+          {% for m in ch.messages %}
+            <div class="msg">
+              <div class="meta">[{{ m.timestamp }}] <span class="author">{{ m.author }}</span> ({{ m.author_id }})</div>
+              <div>{{ m.content }}</div>
+              {% if m.attachments %}
+                <div class="meta">Allegati: {{ m.attachments | join(", ") }}</div>
+              {% endif %}
+            </div>
+          {% else %}
+            <div class="meta">Nessun messaggio registrato in questo canale.</div>
+          {% endfor %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p>Nessun dato disponibile al momento.</p>
+  {% endfor %}
+</body>
+</html>
+"""
+
+
+def register_chat_routes(flask_app) -> None:
+    @flask_app.route("/chats")
+    def chats_view():
+        selected_guild = request.args.get("guild_id") or None
+        selected_channel = request.args.get("channel_id") or None
+
+        all_guilds_raw = get_chats_snapshot()
+        all_guilds = [{"guild_id": g["guild_id"], "guild_name": g["guild_name"]} for g in all_guilds_raw]
+        filtered_guilds = get_chats_snapshot(guild_filter=selected_guild, channel_filter=selected_channel)
+
+        return render_template_string(
+            CHATS_HTML_TEMPLATE,
+            guilds=filtered_guilds,
+            all_guilds=all_guilds,
+            selected_guild=selected_guild,
+            selected_channel=selected_channel,
+        )
+
+    @flask_app.route("/api/chats")
+    def api_chats():
+        selected_guild = request.args.get("guild_id") or None
+        selected_channel = request.args.get("channel_id") or None
+        return jsonify(get_chats_snapshot(guild_filter=selected_guild, channel_filter=selected_channel))
 @bot.event
 async def on_ready():
     await bot.tree.sync()
