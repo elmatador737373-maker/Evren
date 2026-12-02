@@ -496,7 +496,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 # Client Supabase dedicato esclusivamente a E.V.A.
 # Client Groq per l'Intelligenza Artificiale
-groq_client = Groq(api_key=GROQ_API_KEY)
 
 
 # ==========================================
